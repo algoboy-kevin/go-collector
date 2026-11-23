@@ -12,3 +12,12 @@ download/
 # collector*.yaml files keep placeholders: supply the real config at deploy time
 # (./deploy.sh -config .tmp/collector_daily.local.yaml).
 .tmp/*.local.yaml
+
+# Built binary at the repo root (deploy-hl.sh cross-compiles it, never commit)
+/hlrecorder
+
+# Session scratch (runbooks, probe outputs, local configs)
+.tmp/
+
+# macOS
+.DS_Store

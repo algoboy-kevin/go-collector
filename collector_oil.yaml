@@ -1,0 +1,55 @@
+# hlrecorder configuration — RES-002 oil capture (5 HL oil perps across HIP-3 dexes).
+# Research: RES-002-oil-relative-value (cross-dex oil basis). Same contract as
+# collector_hl.yaml (RECORDER_SPEC); symbols validated 2026-10-21 via the venue universe.
+
+# Capture root (created under the remote run dir by deploy-hl.sh).
+data_dir: data/hyperliquid
+
+# Oil perps, validated 2026-10-21 (live status re-checked against the venue universe:
+# the earlier cash/km/mkts/flx candidates are DELISTED — the engine's delisted_policy
+# caught it at startup). xyz:CL identity: WTI (inferred from the textbook Brent-WTI
+# spread vs xyz:BRENTOIL — $7.48 at capture start; no public description exists).
+coins:
+  - xyz:CL          # WTI (inferred — see above)
+  - xyz:BRENTOIL    # Brent
+
+channels:
+  - l2Book
+  - trades
+  - bbo
+  - activeAssetCtx
+
+# This run must be certain every configured coin is live (synchronized research data).
+delisted_policy: fail
+
+# Fresh capture root; refuse a universe change within it.
+on_universe_change: fail
+
+# Backtest/dataset standard (RECORDER_SPEC §7b): 20 levels, paced feed.
+l2Book:
+  fast: false
+
+connector:
+  ws_url: "wss://api.hyperliquid.xyz/ws"
+  info_url: "https://api.hyperliquid.xyz/info"
+  # HIP-3 asset ids (100000 + dexIndex*10000 + idx) cannot be derived from meta.json.
+  record_perp_dexs: true
+
+recording:
+  compression: default
+  flush_interval_ms: 1000
+  ping_interval_ms: 25000
+  ws_ping_interval_ms: 20000
+  queue_size: 8192
+  read_limit_bytes: 16777216
+  min_free_bytes: 524288000
+  reconnect_interval_ms: 500
+
+# At-connect + periodic REST book snapshots (RECORDER_SPEC §7b anchors): SOD/EOD
+# artifacts and staleness cross-checks for the spread research. Never blocks the feed.
+book_anchors:
+  enabled: true
+  interval_secs: 300
+  coins:
+    - xyz:CL
+    - xyz:BRENTOIL

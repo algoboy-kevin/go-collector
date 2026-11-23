@@ -6,13 +6,20 @@
 #   go run ./cmd/hlrecorder -config collector_hl.yaml -duration 1h
 #   ./deploy-hl.sh -server root@IP -ssh-key ~/.ssh/id_ed25519
 #
-# Output, one file per channel per UTC hour:
-#   data/hyperliquid/{meta.json, manifest.json, <channel>/<YYYY-MM-DDTHH>.jsonl.gz}
+# Output, one file per channel per UTC hour, plus a per-run record:
+#   data/hyperliquid/{meta.json, meta-<dex>.json, manifest.json, <channel>/<YYYY-MM-DDTHH>.jsonl.gz}
+#   data/hyperliquid/manifests/<run_id>.json     one record per run, never overwritten
+#   data/hyperliquid/quarantine/<channel>/...    files preserved instead of overwritten
 #
 # Each line is <rx_ns>\t<verbatim frame>\n: the local receive time in nanoseconds, a
 # TAB, and the frame exactly as received. Nothing is parsed, so a venue schema change
 # or a bug in this recorder cannot lose data — see RECORDER_SPEC.md for the file
 # contract and PERP_COLLECTOR_SPEC.md for the design.
+#
+# `manifest.json` is a convenience copy of the NEWEST run, kept so existing readers keep
+# working. The authoritative records are the per-run files under manifests/: a single
+# manifest.json was rewritten by each run, so the second run on a root destroyed the
+# first run's record while its frames survived in quarantine/.
 
 # Capture root. Subdirectories are created per channel. `data/` is gitignored.
 data_dir: data/hyperliquid
@@ -21,9 +28,25 @@ data_dir: data/hyperliquid
 # "BTC" is valid and "btc" is not. Capitalisation is preserved deliberately, and a
 # coin containing whitespace, quotes or control characters is rejected — it is
 # interpolated into a JSON subscription frame, and that is the one injection surface.
+#
+# HIP-3 (builder-deployed) markets live on their own dex and MUST carry its prefix. The
+# venue's asset name is "vntl:OPENAI", not "OPENAI": subscribing to the bare name is
+# rejected, and the rejection closes the connection rather than returning an error, so a
+# wrong name here shows up as a reconnect loop rather than a clear message. The recorder
+# now checks every coin against its dex's universe at startup and refuses to run if one
+# is unknown — but checking first is cheaper:
+#
+#   curl -s -X POST https://api.hyperliquid.xyz/info -H 'Content-Type: application/json' \
+#     -d '{"type":"meta"}' | grep -o '"name":"[^"]*"'            # the default dex
+#   curl -s -X POST https://api.hyperliquid.xyz/info -H 'Content-Type: application/json' \
+#     -d '{"type":"meta","dex":"vntl"}' | grep -o '"name":"[^"]*"'
+#
+# Any dex named here also gets its own meta dump (meta-<dex>.json), because meta.json
+# holds the default dex only — and the ingest cannot build an instrument whose definition
+# is missing, which makes a capture of it unusable rather than merely incomplete.
 coins:
-  - BTC
-  - ETH
+  - xyz:JP225      # Japan 225 index, on the `xyz` dex
+  - vntl:OPENAI    # OpenAI, on the `vntl` dex (`io:OAI` is a separate market)
   - SOL
   - HYPE
   - DOGE
@@ -31,7 +54,6 @@ coins:
 # Channels to record. Each channel gets its own WebSocket connection, because the
 # recorder never parses a frame and so cannot decide where a frame belongs by looking
 # at it: the destination has to be a property of the connection.
-#
 #   l2Book          required   depth snapshots, ~2/s per coin (a paced feed, not a delta)
 #   trades          required   the only source of aggressor side
 #   bbo             recommended top of book, per block on change (~4.7/s per coin measured)
@@ -46,15 +68,46 @@ channels:
   - bbo
   - activeAssetCtx
 
-# l2Book thinning. `fast: true` asks for 5 book levels instead of 20 and roughly halves
-# the l2Book byte rate, which is the largest channel by volume.
+# What to do with a configured coin that the venue still lists but no longer trades:
+# skip | record | fail. Empty means skip.
+#
+# `skip` is the default because a delisted market is not detectable from its feed. The
+# venue accepts the subscription, and because l2Book is a PACED feed its frame counts are
+# identical to every live coin's — in the 2h capture that prompted this, `vntl:OPENAI`
+# delivered 13,242 l2Book updates and 30 trades and ZERO bbo frames, and only the bbo and
+# trades counts revealed it. Skipped coins are listed in the manifest's `coins_skipped`,
+# with their meta dump still written, so the decision is reversible from the capture.
+#
+# `record` is for a study that wants the venue's silence on a dead market. `fail` is for a
+# run that must be certain every configured coin is live.
+delisted_policy: skip
+
+# What to do when data_dir already holds a capture describing DIFFERENT instruments:
+# fail | allow. Empty means fail.
+#
+# It fails by default because a consumer derives one instrument set, and one price
+# precision per coin, from an entire directory. Two universes in one directory produce no
+# error at all — just a capture that looks complete and backtests at the wrong prices. The
+# recorder compares a fingerprint (coins + channels + l2Book params + the meta bytes, which
+# carry szDecimals) against the newest earlier run and refuses, pointing at a sibling root.
+#
+# `allow` is only for a merge you have decided is safe.
+on_universe_change: fail
+
+# l2Book thinning. `fast: true` asks for 5 book levels instead of 20.
 #
 # nSigFigs is deliberately left unset: it thins prices as well as levels, so it destroys
 # raw precision that a capture cannot get back. `mantissa` is only legal together with
 # nSigFigs: 5, so it stays unset too. Everything here is omitted from the subscription
 # frame when unset, so the venue's own defaults are what get recorded.
+#
+# Depth choice (RECORDER_SPEC.md §7b, corrected 2026-10-21): the feed is paced by depth —
+# 20 levels arrive ~0.19/s and 5 levels ~1.84/s — so `fast: false` is BOTH deeper and
+# ~2.8x lighter in bytes/s. `fast: false` is the backtest/dataset standard; `fast: true`
+# is the cadence-first mode (book staleness ~0.5s instead of ~5.4s) and is recorded as
+# reduced-fidelity in the manifest either way.
 l2Book:
-  fast: true
+  fast: false
 
 connector:
   ws_url: "wss://api.hyperliquid.xyz/ws"
@@ -78,10 +131,11 @@ recording:
 
   # Application-level {"method":"ping"}, which the venue answers with
   # {"channel":"pong"}. Hyperliquid closes idle connections after ~60s, so this must
-  # stay below that. 0 selects the connector default (50s); a negative value disables
-  # it. Note it does NOT mean "disabled" — an idle socket with no keepalive is exactly
-  # what the venue closes.
-  ping_interval_ms: 50000
+  # stay below that — with margin. A 2h capture measured this interval as *exactly*
+  # 50.0s (72 pongs in hour 09), i.e. 10s of margin on a 60s timer, which is one
+  # delayed write away from an avoidable reconnect. 25s it is. A negative value
+  # disables the ping; 0 selects the recorder default (also 25s).
+  ping_interval_ms: 25000
 
   # WebSocket-level *control* ping. The pong watchdog (2x this interval) is what
   # catches a half-open socket that still looks connected. 0 selects the connector
@@ -94,10 +148,17 @@ recording:
   # in manifest.json rather than blocking the connection.
   queue_size: 8192
 
-  # Max bytes for a single WebSocket message. 0 selects the connector default (1 MiB),
-  # which is ~116x the largest frame measured live (a 9 KB trades burst). Leaving this
-  # at the default is fine; it is here so it can be lowered deliberately.
-  read_limit_bytes: 1048576
+  # Max bytes for a single WebSocket message. 0 selects the recorder default (16 MiB).
+  #
+  # Do not lower this on the strength of a short probe. The 60s probe's worst frame was
+  # a 9 KB trades burst, which made 1 MiB look like 116x of headroom; the 2h capture then
+  # produced a single 126,590-byte trades frame — 14x bigger, on five mid-cap coins,
+  # three hours later. At 1 MiB that is 8.3x, not 116x, and an oversized frame does not
+  # drop the frame, it kills the connection.
+  #
+  # The number to watch is channel_reports[].largest_frame_bytes. Re-measure it on every
+  # long run: it is a floor on venue behaviour, not a settled property.
+  read_limit_bytes: 16777216
 
   # Free-space floor for data_dir. Below it the recorder stops *cleanly*: the hour in
   # progress is finished, fsynced and renamed, so the capture stays valid and complete

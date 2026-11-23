@@ -4,6 +4,8 @@
 #
 #   ./deploy-hl.sh -server root@YOUR.IP.GOES.HERE -ssh-key ~/.ssh/id_ed25519
 #   ./deploy-hl.sh -server root@1.2.3.4 -ssh-key ~/.ssh/id_ed25519 -duration 1h
+#   ./deploy-hl.sh -server root@1.2.3.4 -ssh-key ~/.ssh/id_ed25519 \
+#       -start-at 2026-10-11T00:00:00Z -duration 168h
 #   ./deploy-hl.sh -server root@1.2.3.4 -ssh-key ~/.ssh/id_ed25519 -config .tmp/collector_hl.local.yaml
 #
 # Deliberately separate from deploy.sh and pointed at its own remote directory
@@ -34,6 +36,7 @@ REMOTE_LOG="$REMOTE_DIR/hlrecorder.log"
 
 CONFIG_NAME="collector_hl.yaml"
 DURATION=""
+START_AT=""
 WIPE_DATA=0
 FORCE=0
 
@@ -55,13 +58,15 @@ while [[ $# -gt 0 ]]; do
       LOCAL_CONFIG="$LOCAL_DIR/$CONFIG_NAME" ;;
     -duration)
       DURATION="$2"; shift 2 ;;
+    -start-at)
+      START_AT="$2"; shift 2 ;;
     -wipe-data)
       WIPE_DATA=1; shift ;;
     -force)
       FORCE=1; shift ;;
     *)
       echo "Unknown flag: $1" >&2
-      echo "Usage: $0 -server root@IP -ssh-key ~/.ssh/id_ed25519 [-config collector_hl.yaml] [-duration 1h] [-wipe-data] [-force]" >&2
+      echo "Usage: $0 -server root@IP -ssh-key ~/.ssh/id_ed25519 [-config collector_hl.yaml] [-duration 1h] [-start-at 2026-10-11T00:00:00Z] [-wipe-data] [-force]" >&2
       exit 1 ;;
   esac
 done
@@ -94,6 +99,18 @@ fi
 if [[ ! -f "$LOCAL_CONFIG" ]]; then
   echo "Error: config not found: $LOCAL_CONFIG" >&2
   exit 1
+fi
+
+# -start-at must be a UTC RFC3339 instant, checked here rather than on the droplet. The binary
+# rejects a non-UTC offset too, but it would do so after the ship, and the failure mode this
+# guards is quiet: 07:00+07:00 IS 00:00Z, so an offset would look like the midnight start the
+# operator asked for while producing a different instant than the one they had in mind.
+if [[ -n "$START_AT" ]]; then
+  if [[ ! "$START_AT" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
+    echo "Error: -start-at must be a UTC RFC3339 instant, e.g. 2026-10-11T00:00:00Z" >&2
+    echo "       got: '$START_AT'" >&2
+    exit 1
+  fi
 fi
 
 # ── 1. Build for Linux amd64 ─────────────────────────────────────────────────
@@ -163,10 +180,21 @@ else
   echo "==> Starting hlrecorder (log: $REMOTE_LOG) ..."
 fi
 
-ssh -i "$SSH_KEY" "${SSH_OPTS[@]}" "$SERVER" \
-  "cd $REMOTE_DIR && setsid ./hlrecorder -config $REMOTE_CONFIG $DURATION_ARGS > $REMOTE_LOG 2>&1 < /dev/null &"
+# The recorder idles inside the process until 5s before this instant and then dials, so the
+# subscription is live AT the boundary rather than a dial late. The -duration clock starts at
+# the recording start, not at process launch, so a run that waits hours still records its full
+# span. A UTC midnight start is what makes every day a whole 24 hours of hour-buckets.
+START_ARGS=""
+if [[ -n "$START_AT" ]]; then
+  START_ARGS="-start-at $START_AT"
+  echo "    start-at $START_AT: idling now, dials at the lead; -duration starts from there"
+fi
 
-# Give it a moment to dial and subscribe, then show only the tail (not a live follow).
+ssh -i "$SSH_KEY" "${SSH_OPTS[@]}" "$SERVER" \
+  "cd $REMOTE_DIR && setsid ./hlrecorder -config $REMOTE_CONFIG $START_ARGS $DURATION_ARGS > $REMOTE_LOG 2>&1 < /dev/null &"
+
+# Give it a moment to dial and subscribe, then show only the tail (not a live follow). When a
+# start-at is set, the tail is expected to be the wait line rather than a connection.
 sleep 5
 echo "==> Startup log:"
 ssh -i "$SSH_KEY" "${SSH_OPTS[@]}" "$SERVER" "tail -n 20 $REMOTE_LOG"

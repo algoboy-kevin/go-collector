@@ -14,6 +14,7 @@
 //	hlrecorder -config collector_hl.yaml
 //	hlrecorder -config collector_hl.yaml -dry-run          # validate + print, no network
 //	hlrecorder -config collector_hl.yaml -duration 1h      # a one-hour capture
+//	hlrecorder -config collector_hl.yaml -start-at 2026-10-11T00:00:00Z -duration 168h
 //	hlrecorder -config collector_hl.yaml -coins BTC,ETH    # replaces the config's coins
 //
 // Exit codes: 0 for a run ended by a signal or -duration, 1 for a run that failed or
@@ -44,10 +45,55 @@ func main() {
 	os.Exit(run())
 }
 
+// startLead is how early the recorder dials before the requested start instant. Zero: dial
+// exactly AT the boundary.
+//
+// A pre-roll looks attractive (the dial, subscribe and ack take ~1.3s, so waking exactly on
+// the instant loses the first second of the window) but it buys that second with the artefact
+// -start-at exists to remove: a few frames land in the PREVIOUS hour's bucket, i.e. a stray
+// partial file belonging to the previous day. One second at the start of a multi-day capture
+// is worth far less than a clean set of whole-day buckets, so the dial is at the boundary and
+// the first frame lands ~1.3s later.
+//
+// Raise this only if the first second of a window matters more than day-aligned buckets.
+const startLead = 0 * time.Second
+
+// parseStartAt accepts the -start-at value: empty for "start now", or an RFC3339 instant that
+// must be UTC.
+//
+// The UTC requirement is deliberate. This flag exists to begin a capture on a UTC day boundary,
+// and an offset like +07:00 would silently mean a different instant to the operator who typed
+// it and to the file names it produces. Rejecting it turns that into one line of usage error.
+func parseStartAt(s string) (time.Time, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}, nil
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return time.Time{}, fmt.Errorf(
+			"start-at: %q is not an RFC3339 instant (want e.g. 2026-10-11T00:00:00Z): %w", s, err)
+	}
+	if _, offset := t.Zone(); offset != 0 {
+		return time.Time{}, fmt.Errorf(
+			"start-at: %q is not UTC (want e.g. 2026-10-11T00:00:00Z)", s)
+	}
+	return t.UTC(), nil
+}
+
+// startWait is how long to wait before dialling, given the requested instant and the current
+// time. Non-positive means dial at once, which is also what happens if the instant has already
+// passed (a late deploy should record, not refuse).
+func startWait(startAt, now time.Time) time.Duration {
+	return startAt.Add(-startLead).Sub(now)
+}
+
 func run() int {
 	configPath := flag.String("config", "collector_hl.yaml", "path to the config file")
 	dataDir := flag.String("data-dir", "", "override data_dir from the config")
 	duration := flag.Duration("duration", 0, "stop after this long (0 runs until signalled)")
+	startAt := flag.String("start-at", "",
+		"UTC RFC3339 instant to begin recording at, e.g. 2026-10-11T00:00:00Z (\"\" starts now)")
 	dryRun := flag.Bool("dry-run", false, "validate the config and print the plan, without connecting")
 	logLevel := flag.String("log", "info", "log level: debug, info, warn, error")
 	coinsFlag := flag.String("coins", "", "comma-separated venue symbols replacing coins from the config, e.g. BTC,ETH,xyz:JP225")
@@ -80,6 +126,34 @@ func run() int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// Wait for the requested start BEFORE anything is constructed. The recorder stamps its run
+	// id and its start time, and fetches the venue metadata, inside NewRecorder — so building it
+	// first would date a midnight capture to the deploy and freeze hours-stale meta.json into
+	// the run that midnight actually opened.
+	if target, err := parseStartAt(*startAt); err != nil {
+		fmt.Fprintf(os.Stderr, "hlrecorder: %v\n", err)
+		return 2
+	} else if wait := startWait(target, time.Now()); wait > 0 {
+		slog.Info("hlrecorder waiting for the requested start",
+			"start_at", target.Format(time.RFC3339),
+			"connect_at", time.Now().Add(wait).UTC().Format(time.RFC3339),
+			"lead", startLead,
+			"in", wait.Round(time.Second))
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			// A signal while waiting is a clean short-circuit, not a failure: nothing was
+			// connected, recorded or written, so there is nothing to report.
+			slog.Info("hlrecorder stopped while waiting for the start", "reason", ctx.Err())
+			return 0
+		}
+	} else if !target.IsZero() {
+		slog.Warn("hlrecorder start-at is in the past or within the lead; starting now",
+			"start_at", target.Format(time.RFC3339), "lead", startLead)
+	}
+
+	// The span is measured from the RECORDING start, not from process launch: a run that waited
+	// eight hours for a UTC midnight must still record its full -duration.
 	if *duration > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, *duration)
@@ -100,6 +174,7 @@ func run() int {
 		"data_dir", cfg.DataDir,
 		"coins", strings.Join(cfg.Coins, ","),
 		"channels", strings.Join(cfg.Channels, ","),
+		"start_at", startAtLabel(*startAt),
 		"duration", durationLabel(*duration),
 		"min_free_bytes", cfg.MinFree(),
 	)
@@ -142,6 +217,15 @@ func durationLabel(d time.Duration) string {
 		return "until signalled"
 	}
 	return d.String()
+}
+
+// startAtLabel renders the start-at flag for the startup log, where an empty value means
+// "now" rather than an empty field.
+func startAtLabel(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "now"
+	}
+	return s
 }
 
 // printPlan validates and describes what a run would do, touching nothing.
