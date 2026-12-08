@@ -7,6 +7,8 @@
 #   ./deploy-hl.sh -server root@1.2.3.4 -ssh-key ~/.ssh/id_ed25519 \
 #       -start-at 2026-10-11T00:00:00Z -duration 168h
 #   ./deploy-hl.sh -server root@1.2.3.4 -ssh-key ~/.ssh/id_ed25519 -config .tmp/collector_hl.local.yaml
+#   ./deploy-hl.sh -server root@10.0.0.5 -ssh-key ~/.ssh/id_ed25519 -arch arm64   # t4g/Graviton
+#   (default arch is amd64, unchanged; pass -arch arm64 for t4g/Graviton)
 #
 # Deliberately separate from deploy.sh and pointed at its own remote directory
 # (/root/go-hlrecorder), so it is impossible for this script to touch the Polymarket
@@ -39,6 +41,9 @@ DURATION=""
 START_AT=""
 WIPE_DATA=0
 FORCE=0
+# Target architecture of the box the binary runs on: amd64 by default so existing
+# x86 droplet deploys are unchanged; pass -arch arm64 for t4g/Graviton.
+ARCH="amd64"
 
 LOCAL_DIR="$(cd "$(dirname "$0")" && pwd)"
 LOCAL_BIN="$LOCAL_DIR/bin/hlrecorder"
@@ -60,13 +65,15 @@ while [[ $# -gt 0 ]]; do
       DURATION="$2"; shift 2 ;;
     -start-at)
       START_AT="$2"; shift 2 ;;
+    -arch)
+      ARCH="$2"; shift 2 ;;
     -wipe-data)
       WIPE_DATA=1; shift ;;
     -force)
       FORCE=1; shift ;;
     *)
       echo "Unknown flag: $1" >&2
-      echo "Usage: $0 -server root@IP -ssh-key ~/.ssh/id_ed25519 [-config collector_hl.yaml] [-duration 1h] [-start-at 2026-10-11T00:00:00Z] [-wipe-data] [-force]" >&2
+      echo "Usage: $0 -server root@IP -ssh-key ~/.ssh/id_ed25519 [-config collector_hl.yaml] [-duration 1h] [-start-at 2026-10-11T00:00:00Z] [-arch arm64|amd64] [-wipe-data] [-force]" >&2
       exit 1 ;;
   esac
 done
@@ -113,11 +120,15 @@ if [[ -n "$START_AT" ]]; then
   fi
 fi
 
-# ── 1. Build for Linux amd64 ─────────────────────────────────────────────────
-echo "==> Building hlrecorder for linux/amd64 ..."
+# ── 1. Build for the target box's architecture ───────────────────────────────
+if [[ "$ARCH" != "arm64" && "$ARCH" != "amd64" ]]; then
+  echo "Error: -arch must be arm64 or amd64, got '$ARCH'" >&2
+  exit 1
+fi
+echo "==> Building hlrecorder for linux/$ARCH ..."
 cd "$LOCAL_DIR"
 mkdir -p bin
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o "$LOCAL_BIN" ./cmd/hlrecorder
+CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -ldflags="-s -w" -o "$LOCAL_BIN" ./cmd/hlrecorder
 echo "    built: $LOCAL_BIN"
 
 # Validate the config before shipping it, so a bad file fails here rather than on the
