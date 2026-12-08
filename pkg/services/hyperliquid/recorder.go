@@ -106,6 +106,14 @@ type RecorderConfig struct {
 	// AnchorTick replaces the periodic anchor ticker; tests drive it by hand. Nil uses a
 	// real ticker at book_anchors.interval_secs.
 	AnchorTick <-chan time.Time
+
+	// PortfolioPollTick replaces the portfolio poller's periodic ticker; tests drive it
+	// by hand. Nil uses a real ticker at portfolio.poll_interval_s.
+	PortfolioPollTick <-chan time.Time
+
+	// PortfolioSweepTick replaces the portfolio poller's perpDexs sweep ticker. Nil uses a
+	// real ticker at portfolio.perp_dexs_sweep_secs.
+	PortfolioSweepTick <-chan time.Time
 }
 
 // Recorder captures every frame the venue sends for the configured channels.
@@ -125,7 +133,14 @@ type Recorder struct {
 	// plans/sinks on purpose: a plan is a WebSocket subscription, and this channel has none.
 	anchorSink *Sink
 	anchors    *bookAnchorer
-	startedAt  time.Time
+	// portfolioSink and portfolio exist only when the portfolio poller is enabled, and
+	// for the same reason as the anchors: REST sampling is not a subscription.
+	portfolioSink *Sink
+	portfolio     *portfolioPoller
+	// coins watches the account streams for a coin outside the configured universe. The
+	// universe is STATIC: this only logs and counts, it never subscribes.
+	coins     *coinWatch
+	startedAt time.Time
 	// runID is the run's identity, stamped into every manifest and every `_meta` line.
 	runID string
 
@@ -147,6 +162,12 @@ type channelConn struct {
 	plan ChannelPlan
 	// anchors, when non-nil, is asked for a fresh round after each reconnect.
 	anchors *bookAnchorer
+	// portfolio, when non-nil, is asked for a round after each user-stream reconnect: its
+	// fills backfill is what closes the gap the dropped socket leaves.
+	portfolio *portfolioPoller
+	// coins watches account frames for a coin outside the configured universe. Static
+	// universe: this never subscribes.
+	coins *coinWatch
 	// runID is the owning run's identity, stamped into this channel's sentinels.
 	runID string
 
@@ -258,6 +279,21 @@ func NewRecorder(opts RecorderConfig) (*Recorder, error) {
 		}
 		r.anchorSink = sink
 	}
+	if cfg.Portfolio.Enabled {
+		sinkCfg := cfg.SinkConfigFor(PortfolioChannel, compression)
+		sinkCfg.RunID = r.runID
+		sink, err := NewSink(sinkCfg)
+		if err != nil {
+			r.closeSinks()
+			return nil, err
+		}
+		r.portfolioSink = sink
+		// Built here, started in Start: the poller's sink has to exist before anything
+		// can enqueue, and its dex list has to be known before the manifest is written.
+		r.portfolio = newPortfolioPoller(opts.Info, sink, cfg.Portfolio, cfg.UserAddress,
+			opts.Now, opts.PortfolioPollTick, opts.PortfolioSweepTick)
+	}
+	r.coins = newCoinWatch(cfg.Coins)
 	return r, nil
 }
 
@@ -347,7 +383,7 @@ func (r *Recorder) Start(ctx context.Context) error {
 
 	// What decides the instrument set, digested. Compared against earlier runs so two
 	// experiments cannot silently share a directory — see checkUniverseChange.
-	fingerprint := UniverseFingerprint(coins, r.cfg.Channels, l2Params(r.cfg), dumps.Metas)
+	fingerprint := UniverseFingerprintFor(coins, r.cfg.Channels, r.cfg.UserAddress, l2Params(r.cfg), dumps.Metas)
 	if err := r.checkUniverseChange(fingerprint); err != nil {
 		return err
 	}
@@ -366,6 +402,9 @@ func (r *Recorder) Start(ctx context.Context) error {
 			r.cfg.BookAnchors.Interval(), r.opts.AnchorDelay, r.opts.Now, r.opts.AnchorTick)
 		m.BookAnchors = r.anchors.manifest(r.cfg.BookAnchors)
 	}
+	if r.portfolio != nil {
+		m.Portfolio = r.portfolio.manifest(r.cfg.Portfolio)
+	}
 	if err := WriteManifest(r.cfg.DataDir, m); err != nil {
 		return err
 	}
@@ -378,16 +417,23 @@ func (r *Recorder) Start(ctx context.Context) error {
 	if r.anchors != nil {
 		r.anchors.Start(ctx)
 	}
+	// The poller's startup round also runs inside its own goroutine: its perpDexs sweep
+	// and first clearinghouseState must not delay the first stream frame.
+	if r.portfolio != nil {
+		r.portfolio.Start(ctx)
+	}
 
 	opts := r.cfg.Options()
 	for _, plan := range r.plans {
 		cc := &channelConn{
-			anchors: r.anchors,
-			ch:      plan.Channel,
-			sink:    r.sinks[plan.Channel],
-			plan:    plan,
-			runID:   r.runID,
-			sides:   map[string]int64{},
+			anchors:   r.anchors,
+			portfolio: r.portfolio,
+			coins:     r.coins,
+			ch:        plan.Channel,
+			sink:      r.sinks[plan.Channel],
+			plan:      plan,
+			runID:     r.runID,
+			sides:     map[string]int64{},
 		}
 
 		// Each manager needs its own base: the dispatcher lives on the base, so a
@@ -682,6 +728,15 @@ func (r *Recorder) checkUniverseChange(fingerprint string) error {
 // hours and then hit a network blip is not punished for it.
 func (r *Recorder) checkFlap() error {
 	for _, cc := range r.conns {
+		if IsAccountChannel(cc.ch) {
+			// Silence on an account channel is the norm: the venue pushes a fill only when
+			// the account trades. A week of a healthy but idle socket can accumulate 15
+			// reconnects without one frame, and stopping a 120h capture for that would be
+			// the guard firing on correct behaviour. The userFills backfill in the
+			// portfolio poller is what covers a missed window there, and it is driven by
+			// the reconnect itself.
+			continue
+		}
 		frames := cc.sink.Frames()
 		if frames > cc.framesAtLastCheck.Load() {
 			cc.framesAtLastCheck.Store(frames)
@@ -761,6 +816,11 @@ func (r *Recorder) stopConnections() {
 	for _, cc := range r.conns {
 		cc.ws.Stop()
 	}
+	// After the sockets: a user-stream reconnect triggered during shutdown cannot then
+	// ask a stopped poller for a round it would abandon half-written.
+	if r.portfolio != nil {
+		r.portfolio.Stop()
+	}
 }
 
 // closeSinks drains and finishes every channel file. The first error is returned; all
@@ -771,6 +831,11 @@ func (r *Recorder) closeSinks() error {
 	if r.anchorSink != nil {
 		if err := r.anchorSink.Stop(); err != nil {
 			first = fmt.Errorf("%s: %w", BookAnchorsChannel, err)
+		}
+	}
+	if r.portfolioSink != nil {
+		if err := r.portfolioSink.Stop(); err != nil && first == nil {
+			first = fmt.Errorf("%s: %w", PortfolioChannel, err)
 		}
 	}
 	for _, plan := range r.plans {
@@ -806,6 +871,15 @@ func (r *Recorder) writeSentinel(s Sentinel) {
 			slog.Error("hyperliquid: sentinel dropped", "channel", plan.Channel, "event", s.Event)
 		}
 	}
+	// The REST channels have no connection and no plan, so their `stopped` mark would be
+	// missed by the loop above — and a stream with no terminal mark reads as cut off.
+	if r.portfolioSink != nil {
+		if line, err := SentinelLine(s, now); err != nil {
+			slog.Error("hyperliquid: build sentinel", "channel", PortfolioChannel, "event", s.Event, "err", err)
+		} else if !r.portfolioSink.EnqueueSentinel(now, line) {
+			slog.Error("hyperliquid: sentinel dropped", "channel", PortfolioChannel, "event", s.Event)
+		}
+	}
 }
 
 // writeFinalManifest rewrites manifest.json with the outcome. Failure to write it is
@@ -831,6 +905,10 @@ func (r *Recorder) writeFinalManifest() {
 	if r.anchors != nil {
 		m.BookAnchors = r.anchors.manifest(r.cfg.BookAnchors)
 		m.ChannelReports = append(m.ChannelReports, r.anchorReport())
+	}
+	if r.portfolio != nil {
+		m.Portfolio = r.portfolio.manifest(r.cfg.Portfolio)
+		m.ChannelReports = append(m.ChannelReports, r.portfolioReport())
 	}
 
 	if err := WriteManifest(r.cfg.DataDir, m); err != nil {
@@ -925,6 +1003,14 @@ func (r *Recorder) anchorReport() ChannelReport {
 	return rep
 }
 
+// portfolioReport is the portfolio entry in channel_reports. It has no largest-frame
+// figure worth a field of its own: every sample is one verbatim /info body.
+func (r *Recorder) portfolioReport() ChannelReport {
+	rep := ChannelReport{Channel: PortfolioChannel}
+	fillSinkReport(&rep, r.portfolioSink)
+	return rep
+}
+
 func (r *Recorder) setStop(reason string, err error) {
 	r.mu.Lock()
 	if r.stopReason == "" {
@@ -973,6 +1059,21 @@ func (c *channelConn) onRawFrame(frame []byte, rx time.Time) {
 		}
 	}
 	c.lastRx.Store(rx.UnixNano())
+
+	// Static universe. A coin that first appears in an account frame is LOGGED, never
+	// subscribed: the subscription set was built once, at Start, and a universe that grew
+	// mid-capture would blend two instrument sets. This runs after the enqueue and cannot
+	// affect it.
+	if c.coins != nil && IsAccountChannel(c.ch) {
+		for _, coin := range c.coins.Observe(frame) {
+			if c.portfolio != nil {
+				c.portfolio.noteUnknownCoin(coin)
+				continue
+			}
+			slog.Warn("hyperliquid: coin in an account frame is not in the configured universe; static universe, not subscribed",
+				"channel", c.ch, "coin", coin)
+		}
+	}
 }
 
 // onEvent consumes the connector's typed events. They are telemetry only: the capture
@@ -1014,6 +1115,11 @@ func (c *channelConn) onStatus(st ws.ConnectionStatus) {
 		if n := c.connects.Add(1); n > 1 {
 			if c.anchors != nil {
 				c.anchors.Request(AnchorReconnect)
+			}
+			// A user-stream reconnect means fills were missed: ask the poller for a round,
+			// whose userFillsByTime backfill closes the gap from the newest fill seen.
+			if c.portfolio != nil && IsAccountChannel(c.ch) {
+				c.portfolio.Request(PortfolioReconnect)
 			}
 			// A reconnect. Counted until a frame arrives, so the flap detector can tell
 			// "this connection is being refused" from "this market is quiet".

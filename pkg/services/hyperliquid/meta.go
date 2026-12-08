@@ -183,6 +183,14 @@ type Manifest struct {
 	// without them has a manifest identical to one from before the feature existed.
 	BookAnchors *BookAnchorsManifest `json:"book_anchors,omitempty"`
 
+	// Portfolio describes the account-state poller. Absent when it is off.
+	Portfolio *PortfolioManifest `json:"portfolio,omitempty"`
+
+	// UserAddress is the account whose streams and state this capture describes. It is
+	// part of the experiment, not an implementation detail: the same directory must never
+	// hold two accounts' fills.
+	UserAddress string `json:"user_address,omitempty"`
+
 	// StopReason is "signal", "duration", "disk_low", "write_error" or "channel_stopped".
 	StopReason string `json:"stop_reason,omitempty"`
 
@@ -498,6 +506,7 @@ func (c *Config) ManifestHeader(started time.Time, runID string, compression int
 	if l2 := l2Params(c); l2 != nil {
 		m.L2BookParams = l2
 	}
+	m.UserAddress = c.UserAddress
 	for _, name := range c.Channels {
 		m.Channels = append(m.Channels, strings.TrimSpace(name))
 	}

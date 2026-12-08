@@ -228,6 +228,15 @@ func startAtLabel(s string) string {
 	return s
 }
 
+// dexName renders a dex for the plan's universe lines: the default dex has no name on
+// the wire (it is the empty string), so it is spelled out here.
+func dexName(dex string) string {
+	if dex == "" {
+		return "(default)"
+	}
+	return dex
+}
+
 // printPlan validates and describes what a run would do, touching nothing.
 //
 // It builds the real subscriptions through the same code the recorder uses, so a
@@ -258,6 +267,28 @@ func printPlan(cfg *hyperliquid.Config, path string) int {
 	}
 	fmt.Printf("ws          %s\n", cfg.Connector.WSURL)
 	fmt.Printf("info        %s\n", cfg.Connector.InfoURL)
+	if cfg.UserAddress != "" {
+		fmt.Printf("user        %s\n", cfg.UserAddress)
+	} else {
+		fmt.Printf("user        (none: no account channels)\n")
+	}
+	if cfg.Portfolio.Enabled {
+		fmt.Printf("portfolio   clearinghouseState + frontendOpenOrders every %s across the default dex and the active HIP-3 dexes\n",
+			cfg.Portfolio.PollInterval())
+		fmt.Printf("            perpDexs sweep every %s; fills backfill %s back at startup and from the newest fill after a reconnect\n",
+			cfg.Portfolio.SweepInterval(), cfg.Portfolio.FillsLookback())
+		fmt.Printf("fills       userFillsByTime, %d fills/response, venue history cap %d\n",
+			hyperliquid.FillsPageLimit, hyperliquid.FillsHistoryCap)
+	} else {
+		fmt.Printf("portfolio   disabled\n")
+	}
+	// Static universe: the coin set is fixed here and validated against each dex's meta
+	// at startup. -dry-run does not fetch meta (it makes no network call at all), so what
+	// it can say is which dex each coin belongs to and which meta files the run will need.
+	for _, group := range hyperliquid.GroupCoinsByDex(cfg.Coins) {
+		fmt.Printf("universe    %-8s %2d coin(s): %s\n", dexName(group.Dex), len(group.Coins), strings.Join(group.Coins, ","))
+	}
+	fmt.Printf("            static: no dynamic subscribe; a coin first seen later in an account frame is logged, never subscribed\n")
 	fmt.Println()
 	for _, plan := range plans {
 		fmt.Printf("  %-15s %d subscription(s)\n", plan.Channel, len(plan.Subscriptions))

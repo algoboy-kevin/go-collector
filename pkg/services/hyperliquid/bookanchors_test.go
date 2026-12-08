@@ -274,6 +274,11 @@ func TestBookAnchorsCoinSubset(t *testing.T) {
 
 	stop := startRun(r)
 	waitUntil(t, 10*time.Second, "startup anchors", func() bool { return info.total() >= 1 })
+	// Wait for the connection too. Anchors run BEFORE the dial (so a slow /info call cannot
+	// delay the capture), which means stopping on the anchor alone cancels a handshake still
+	// in flight and Run reports it as a start failure. The neighbouring tests wait for a
+	// frame for the same reason.
+	waitUntil(t, 10*time.Second, "frames", func() bool { return r.sinks["trades"].Frames() >= 1 })
 	if err := stop(); err != nil {
 		t.Fatalf("Run: %v", err)
 	}

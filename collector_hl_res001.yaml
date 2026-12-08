@@ -1,0 +1,191 @@
+# hlrecorder configuration — RES-001 lean L2 capture, account `marbles-towhee`.
+#
+# Usage (worktree root):
+#   go run ./cmd/hlrecorder -config collector_hl_res001.yaml -dry-run
+#   go run ./cmd/hlrecorder -config collector_hl_res001.yaml -duration 120h
+#   ./deploy-hl.sh -server root@<ip> -ssh-key <key> -duration 120h
+#
+# Design: the "lean L2" capture accepted for RES-001 (res-marbles-towhee notes/DATA-CONTRACT.md,
+# "Fidelity statement"). Three streams, one REST poller, no candles:
+#
+#   bbo          70 coin-scoped subscriptions on ONE connection: top of book per coin, the only
+#                market data this study needs. There is no l2Book, no trades and no
+#                activeAssetCtx: the panel cannot see inside the top of book by design.
+#   orderUpdates the account's own order lifecycle, keyed by user_address (no coin argument).
+#   userFills    the account's own fills, keyed by user_address.
+#   portfolio    REST: clearinghouseState + frontendOpenOrders every 300 s across the default
+#                dex and the active HIP-3 dexes, perpDexs swept every 20 min, and a
+#                userFillsByTime backfill at startup and after a user-stream reconnect.
+#
+# Candles are NOT recorded: they are pulled by a script after capture (one-shot candleSnapshot).
+#
+# Output, one file per channel per UTC hour, plus a per-run record:
+#   data/hyperliquid/res001/{meta.json, meta-<dex>.json, manifest.json,
+#                            <channel>/<YYYY-MM-DDTHH>.jsonl.gz, manifests/<run_id>.json}
+# Every line stays `<rx_ns>\t<frame>\n`; the sentinel schema is unchanged. The REST channels
+# (portfolio) wrap the verbatim /info body in {"channel":"portfolio","request":...,
+# "data":<body>} and are read by the same parser as the WS channels.
+#
+# The 300 s sweep is a REST BRACKET around the WS streams, not a replacement for them: inventory
+# is observed only at the snapshots, and the contract says so. The fill backfill exists so a
+# dropped `userFills` socket leaves a detectable, repairable overlap rather than a silent hole;
+# the converter dedupes on (tid, oid, ts_ms).
+
+# Capture root. A sibling of the generic L2 captures on purpose: this is one account's lean
+# capture, and on_universe_change compares against the newest run in THIS root.
+data_dir: data/hyperliquid/res001
+
+# The account the two account streams subscribe for, and whose state the poller records.
+# Without it, orderUpdates/userFills cannot build a subscription frame (the venue keys them
+# by address, not by coin), and the config is rejected rather than run half-blind.
+user_address: "0x1081e214bd6f0137234b92432d9b6033b88965b7"
+
+# Static portfolio universe. Derived 2026-12-08 from the account's own activity, NOT from a
+# market ranking: the union of every coin in its last ~10k fills (14 days, userFillsByTime)
+# with every coin in its current clearinghouseState positions and frontendOpenOrders across
+# the default dex and the HIP-3 dexes `xyz`, `para`, `io`. That is 70 names where the study
+# text says "~58": the book quotes ~58 at a time and rotates names, so a snapshot-only list
+# would lose the market data of any coin it starts quoting mid-capture.
+#
+# The list is STATIC. At startup every coin is checked against its own dex's `meta` and the
+# run refuses to start on an unknown one; a coin that first appears later in orderUpdates is
+# LOGGED (and counted in manifest.portfolio.unknown_coins), never subscribed — a universe
+# that grows mid-capture would blend two instrument sets, which on_universe_change: fail
+# exists to prevent. Re-derive this list, as a deliberate edit, before a new capture.
+coins:
+  - io:AAPL
+  - io:ANTH
+  - io:CRCL
+  - io:DRAM
+  - io:EWY
+  - io:GOOGL
+  - io:GPRO
+  - io:INTC
+  - io:IONQ
+  - io:META
+  - io:MU
+  - io:NBIS
+  - io:NVDL
+  - io:SOXL
+  - io:SOXS
+  - para:AAOI
+  - para:ANTH
+  - para:AVGO
+  - para:CIEN
+  - para:CIFR
+  - para:COHR
+  - para:CRDO
+  - para:CRWD
+  - para:GDX
+  - para:GLW
+  - para:IGV
+  - para:IREN
+  - para:LRCX
+  - para:MELI
+  - para:NET
+  - para:RDDT
+  - para:SMCI
+  - para:SMH
+  - para:SOFI
+  - para:STX
+  - para:TER
+  - para:TTWO
+  - para:VST
+  - xyz:AAOI
+  - xyz:AVGO
+  - xyz:BB
+  - xyz:BIRD
+  - xyz:BX
+  - xyz:CRWD
+  - xyz:EBAY
+  - xyz:EWJ
+  - xyz:EWZ
+  - xyz:GLW
+  - xyz:GME
+  - xyz:IBM
+  - xyz:ICE
+  - xyz:IREN
+  - xyz:JP225
+  - xyz:KSTR
+  - xyz:LRCX
+  - xyz:LYTE
+  - xyz:MUU
+  - xyz:NCLD
+  - xyz:NET
+  - xyz:PURRDAT
+  - xyz:QNT
+  - xyz:RDDT
+  - xyz:RIVN
+  - xyz:SMCI
+  - xyz:SMH
+  - xyz:SOXS
+  - xyz:TQQQ
+  - xyz:TTWO
+  - xyz:XBI
+  - xyz:XLE
+
+# Channels. One WebSocket connection per channel; every coin rides its channel's single
+# subscription list. No `candle` (pulled after capture), no `l2Book`, no `trades`, no
+# `activeAssetCtx` (lean L2 design).
+channels:
+  - bbo
+  - orderUpdates
+  - userFills
+
+# A configured coin the venue still lists but no longer trades: skip | record | fail.
+# `skip` is right here — a delisted HIP-3 name would otherwise spend a subscription and a
+# bbo slot on silence, and the skip is recorded in the manifest with its meta dump intact.
+delisted_policy: skip
+
+# Refuse to record into a root that already holds a capture of DIFFERENT instruments (or of a
+# different account: the fingerprint includes user_address). A sibling root is a one-line fix;
+# a blended universe is not recoverable.
+on_universe_change: fail
+
+# No l2Book: the block is omitted entirely, because the recorder rejects l2Book parameters on
+# a config that does not record l2Book. (fast:false would be pointless here anyway.)
+
+connector:
+  ws_url: "wss://api.hyperliquid.xyz/ws"
+  info_url: "https://api.hyperliquid.xyz/info"
+  # Required for this study: every coin is a HIP-3 market, whose asset id is
+  # 100000 + dexIndex*10000 + indexInMeta — expressible only with the perpDexs list.
+  record_perp_dexs: true
+
+recording:
+  # gzip level 6: CPU is idle on the capture box, disk is the scarce resource.
+  compression: default
+
+  # kill -9 exposure is at most one interval; the hour in progress stays readable.
+  flush_interval_ms: 1000
+
+  # Application-level {"method":"ping"}; the venue closes an idle socket at ~60s.
+  ping_interval_ms: 25000
+  ws_ping_interval_ms: 20000
+
+  # Bounded queue: dropping is counted in the manifest rather than throttling the read loop.
+  queue_size: 8192
+
+  # Re-measure channel_reports[].largest_frame_bytes on the run; bbo frames are small and
+  # bursty, and an oversized frame kills the connection rather than dropping one frame.
+  read_limit_bytes: 16777216
+
+  # Clean stop before the disk fills: the hour in progress is fsynced and renamed. The
+  # estimate for this universe (~70 bbo coins, ~0.5 GB/day compressed) puts 120h near 3 GB;
+  # the floor leaves the capture room to end cleanly rather than be truncated.
+  min_free_bytes: 2147483648
+
+  # Backing off to the connector's 30s ceiling; 30 new connections/min is the venue budget.
+  reconnect_interval_ms: 500
+
+# Account-state poller (pkg/services/hyperliquid/portfoliopoller.go).
+portfolio:
+  enabled: true
+  # 300 s per the data contract: the inventory observation cadence, not a market cadence.
+  poll_interval_s: 300
+  # 20 min, inside the 15-30 min band: a dex deployed mid-capture joins the poll set.
+  perp_dexs_sweep_s: 1200
+  # The startup backfill reaches one hour back; a reconnect backfill starts from the newest
+  # fill already seen. The venue serves at most 2000 fills/call and only the 10000 most
+  # recent fills; a backfill that exhausts that window is recorded as fills_cap_hit.
+  fills_start_lookback_s: 3600
