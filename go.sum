@@ -14,6 +14,8 @@ github.com/VictoriaMetrics/fastcache v1.13.0 h1:AW4mheMR5Vd9FkAPUv+NH6Nhw+fmbTMG
 github.com/VictoriaMetrics/fastcache v1.13.0/go.mod h1:hHXhl4DA2fTL2HTZDJFXWgW0LNjo6B+4aj2Wmng3TjU=
 github.com/algoboy-kevin/go-des v0.1.5 h1:LeE9rF/RfUMbMFdJ184KPePbNUSwxWddfJmBBYfQPlE=
 github.com/algoboy-kevin/go-des v0.1.5/go.mod h1:NNgiyhWn95vWcoYTtPj4KU3XWaqRcV+2+AJGWpSD1YE=
+github.com/algoboy-kevin/go-exchange-connector v0.12.1 h1:AgetS4+09gblFNK5eoxy3ZEWjXQ7oYv1jHQbLXWtrWg=
+github.com/algoboy-kevin/go-exchange-connector v0.12.1/go.mod h1:RwMjRC03RCKCt5wF9X7O+YaMnNnPPRD1LFYUomIWslI=
 github.com/beorn7/perks v1.0.1 h1:VlbKKnNfV8bJzeqoa4cOKqO6bYr3WgKZxO8Z16+hsOM=
 github.com/beorn7/perks v1.0.1/go.mod h1:G2ZrVWU2WbWT9wwq4/hrbKbnv/1ERSJQ0ibhJ6rlkpw=
 github.com/bits-and-blooms/bitset v1.24.0 h1:H4x4TuulnokZKvHLfzVRTHJfFfnHEeSYJizujEZvmAM=

@@ -79,6 +79,11 @@ type Config struct {
 	// useless for market making and waste disk).
 	Channels []string `yaml:"channels"`
 
+	// UserAddress is the account the `orderUpdates` and `userFills` channels subscribe
+	// for. Required when either is in `channels`, and meaningless otherwise: the venue's
+	// account streams are keyed by address, not by coin.
+	UserAddress string `yaml:"user_address"`
+
 	L2Book    L2BookConfig    `yaml:"l2Book"`
 	Connector ConnectorConfig `yaml:"connector"`
 	Recording RecordingConfig `yaml:"recording"`
@@ -86,6 +91,10 @@ type Config struct {
 	// BookAnchors enables REST l2Book anchor snapshots. Absent or enabled=false is off,
 	// and off changes nothing in the capture or the manifest.
 	BookAnchors BookAnchorsConfig `yaml:"book_anchors"`
+
+	// Portfolio enables the account-state poller (portfoliopoller.go): collateral and
+	// positions per active dex, resting orders, the dex list, and a fill backfill.
+	Portfolio PortfolioConfig `yaml:"portfolio"`
 }
 
 // BookAnchorsConfig configures the book-anchor dumper (bookanchors.go).
@@ -277,6 +286,56 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	// The account channels are keyed by address, not by coin, so the address is part of
+	// the subscription set: an account channel without one cannot build a frame.
+	hasAccountChannel := false
+	for _, ch := range chans {
+		if IsAccountChannel(ch) {
+			hasAccountChannel = true
+		}
+	}
+	if raw := strings.TrimSpace(c.UserAddress); raw != "" {
+		user, err := hl.NormalizeUser(raw)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("user_address: %w", err))
+		} else {
+			c.UserAddress = user
+		}
+	} else if hasAccountChannel {
+		errs = append(errs, fmt.Errorf("user_address: required when `channels` include %s or %s",
+			hl.ChannelOrderUpdates, hl.ChannelUserFills))
+	}
+
+	// Portfolio poller. Only checked when enabled, so a dormant block cannot fail a run.
+	if c.Portfolio.Enabled {
+		if c.UserAddress == "" {
+			errs = append(errs, errors.New("portfolio: enabled but user_address is empty"))
+		}
+		if n := c.Portfolio.PollIntervalSecs; n != 0 && n < 30 {
+			errs = append(errs, fmt.Errorf("portfolio.poll_interval_s: got %d, want >= 30 (0 selects 300)", n))
+		}
+		if n := c.Portfolio.PerpDexsSweepSecs; n != 0 && n < 60 {
+			errs = append(errs, fmt.Errorf("portfolio.perp_dexs_sweep_s: got %d, want >= 60 (0 selects 1200)", n))
+		}
+		if n := c.Portfolio.FillsStartLookbackSecs; n < 0 {
+			errs = append(errs, fmt.Errorf("portfolio.fills_start_lookback_s: got %d, want >= 0", n))
+		}
+		seenDex := map[string]bool{}
+		for i, raw := range c.Portfolio.Dexes {
+			dex := strings.TrimSpace(raw)
+			if dex == "" {
+				errs = append(errs, fmt.Errorf("portfolio.dexes[%d]: empty dex name", i))
+				continue
+			}
+			if seenDex[dex] {
+				errs = append(errs, fmt.Errorf("portfolio.dexes[%d]: duplicate dex %q", i, dex))
+				continue
+			}
+			seenDex[dex] = true
+			c.Portfolio.Dexes[i] = dex
+		}
+	}
+
 	// Compression.
 	if _, err := c.CompressionLevel(); err != nil {
 		errs = append(errs, err)
@@ -348,6 +407,18 @@ var recordedChannels = []hl.Channel{
 	hl.ChannelBBO,
 	hl.ChannelActiveAssetCtx,
 	hl.ChannelAllMids,
+	// The account channels. They carry no coin: the subscription is keyed by the
+	// configured user_address, and the frames are the account's own rather than the
+	// market's.
+	hl.ChannelOrderUpdates,
+	hl.ChannelUserFills,
+}
+
+// IsAccountChannel reports whether a channel subscribes for an account address instead
+// of a coin list. The connector keeps its own (unexported) notion of this; the recorder
+// restates it here because it decides how a plan is built.
+func IsAccountChannel(ch hl.Channel) bool {
+	return ch == hl.ChannelOrderUpdates || ch == hl.ChannelUserFills
 }
 
 // RecordedChannels returns the channels this recorder is willing to record.
@@ -444,12 +515,21 @@ func (c *Config) PlanFor(coins []string) ([]ChannelPlan, error) {
 	plans := make([]ChannelPlan, 0, len(chans))
 	for _, ch := range chans {
 		channelCoins := coins
-		if ch == hl.ChannelAllMids {
+		params := c.SubParamsFor(ch)
+		switch {
+		case ch == hl.ChannelAllMids:
 			// allMids is global and takes no coin.
 			channelCoins = nil
+		case IsAccountChannel(ch):
+			// The account channels take no coin and one address: the subscription is
+			// {"type":"orderUpdates","user":"0x..."} (Hyperliquid docs, "WebSocket
+			// subscriptions" — exchange-docs-hub catalog.json, hyperliquid
+			// llms-full source).
+			channelCoins = nil
+			params.User = c.UserAddress
 		}
 
-		subs, err := hl.BuildSubscriptions(ch, channelCoins, c.SubParamsFor(ch))
+		subs, err := hl.BuildSubscriptions(ch, channelCoins, params)
 		if err != nil {
 			return nil, fmt.Errorf("channel %s: %w", ch, err)
 		}

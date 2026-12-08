@@ -225,6 +225,23 @@ func ApplyDelistedPolicy(coins []string, universes map[string]Universe, policy s
 // either rejects the write with a confusing "mixed identities" error or, worse, the
 // backtest fills at the wrong prices. Comparing fingerprints at startup turns that into
 // one sentence before any data is written.
+//
+// UniverseFingerprintFor extends this with the account address, so a root that recorded
+// one account cannot be continued by a run recording another. The account streams are the
+// same channels either way, so the channel list alone cannot tell them apart — and an
+// account capture that silently mixes two accounts is not recoverable.
+func UniverseFingerprintFor(coins, channels []string, user string, l2 *L2BookParams, metas map[string][]byte) string {
+	base := UniverseFingerprint(coins, channels, l2, metas)
+	if user == "" {
+		return base
+	}
+	h := sha256.New()
+	fmt.Fprintf(h, "universe:%s\nuser:%s\n", base, user)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// UniverseFingerprint digests the instrument set alone (see UniverseFingerprintFor when
+// an account address is part of the experiment).
 func UniverseFingerprint(coins, channels []string, l2 *L2BookParams, metas map[string][]byte) string {
 	h := sha256.New()
 
